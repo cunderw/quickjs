@@ -2861,10 +2861,20 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
 {
     JSRuntime *rt = JS_GetRuntime(ctx);
     JSThreadState *ts = js_get_thread_state(rt);
-    int r, w, ret, nfds, min_delay, poll_nfds;
+    int r, w, ret, nfds, min_delay, poll_nfds, k, best, first;
     JSOSRWHandler *rh;
     struct list_head *el;
     struct pollfd *pfd, *pfds, pfds_local[64];
+    /* nxnode: fairness between timers and I/O (single thread only).
+       Upstream runs one expired timer and returns without polling the fds, so a
+       program that always has an expired timer (a UI on a slow machine) never reads
+       its sockets; a TLS handshake then stalls until the server drops it. After a
+       timer turn, the next call polls the fds first without waiting. Upstream also
+       serves only the first ready fd in list order, so one busy fd starves the rest.
+       Here each call serves the ready fd with the next higher number after the fd
+       served last (round robin by fd number, which list reordering cannot defeat). */
+    static int io_turn;
+    static int last_fd = -1;
 
     min_delay = timeout_ms;
 
@@ -2885,11 +2895,16 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
         }
     }
 
-    if (flags & JS_OS_POLL_RUN_TIMERS) {
+    if (io_turn) {
+        io_turn = 0;
+        min_delay = 0; /* poll the fds without waiting; timers run on the next call */
+    } else if (flags & JS_OS_POLL_RUN_TIMERS) {
         if (js_os_run_timers(rt, ctx, ts, &min_delay))
             return -1;
-        if (min_delay == 0)
+        if (min_delay == 0) {
+            io_turn = 1;
             return 0; // expired timer
+        }
         if (min_delay < 0)
             if (list_empty(&ts->os_rw_handlers) && list_empty(&ts->port_list))
                 return -1; /* no more events */
@@ -2962,9 +2977,31 @@ static int js_os_poll_internal(JSContext *ctx, int timeout_ms, int flags)
         ret = -1;
         goto done;
     }
-    for (pfd = pfds; poll_nfds-- > 0; pfd++) {
+    best = -1; first = -1;
+    for (k = 0; k < poll_nfds; k++) {
+        pfd = &pfds[k];
+        rh = find_rh(ts, pfd->fd);
+        if (!rh)
+            continue;
+        r = (POLLERR|POLLHUP|POLLNVAL|POLLIN) * !JS_IsNull(rh->rw_func[0]);
+        w = (POLLERR|POLLHUP|POLLNVAL|POLLOUT) * !JS_IsNull(rh->rw_func[1]);
+        if (!((r | w) & pfd->revents))
+            continue;
+        if (first < 0 || pfd->fd < pfds[first].fd)
+            first = k;
+        if (pfd->fd > last_fd && (best < 0 || pfd->fd < pfds[best].fd))
+            best = k;
+    }
+    if (best < 0)
+        best = first;
+    for (k = 0; k < poll_nfds; k++) {
+        pfd = &pfds[k];
+        if (best >= 0 && k != best)
+            continue;
         rh = find_rh(ts, pfd->fd);
         if (rh) {
+            if (best >= 0)
+                last_fd = pfd->fd;
             r = (POLLERR|POLLHUP|POLLNVAL|POLLIN) * !JS_IsNull(rh->rw_func[0]);
             w = (POLLERR|POLLHUP|POLLNVAL|POLLOUT) * !JS_IsNull(rh->rw_func[1]);
             if (r & pfd->revents) {
