@@ -77,6 +77,11 @@ typedef sig_t sighandler_t;
 #define environ (*_NSGetEnviron())
 #endif
 
+#if defined(__NeXT__)
+typedef void (*sighandler_t)(int);
+extern char **environ;
+#endif
+
 #ifdef __sun
 typedef void (*sighandler_t)(int);
 extern char **environ;
@@ -3277,7 +3282,7 @@ static JSValue js_os_stat(JSContext *ctx, JSValueConst this_val,
                                   JS_NewInt64(ctx, st.st_blocks),
                                   JS_PROP_C_W_E);
 #endif
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__NeXT__)
         JS_DefinePropertyValueStr(ctx, obj, "atime",
                                   JS_NewInt64(ctx, (int64_t)st.st_atime * 1000),
                                   JS_PROP_C_W_E);
@@ -3581,7 +3586,7 @@ static int my_execvpe(const char *filename, char **argv, char **envp)
 
 static void (*js_os_exec_closefrom)(int);
 
-#if !defined(EMSCRIPTEN) && !defined(__wasi__)
+#if !defined(EMSCRIPTEN) && !defined(__wasi__) && !defined(__NeXT__)
 
 static js_once_t js_os_exec_once = JS_ONCE_INIT;
 
@@ -3747,7 +3752,7 @@ static JSValue js_os_exec(JSContext *ctx, JSValueConst this_val,
 
     }
 
-#if !defined(EMSCRIPTEN) && !defined(__wasi__)
+#if !defined(EMSCRIPTEN) && !defined(__wasi__) && !defined(__NeXT__)
     // should happen pre-fork because it calls dlsym()
     // and that's not an async-signal-safe function
     js_once(&js_os_exec_once, js_os_exec_once_init);
