@@ -127,6 +127,11 @@ Return the TTY size as `[width, height]` or `null` if not available.
 ### `ttySetRaw(fd)`
 
 Set the TTY in raw mode.
+The first call saves the TTY modes. The process restores them at exit, also on `SIGINT`, `SIGTERM` and `SIGHUP` with the default action.
+
+### `ttyRestore(fd)`
+
+Put back the TTY modes that the first `ttySetRaw(fd)` saved (POSIX only).
 
 ### `remove(filename)`
 

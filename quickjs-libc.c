@@ -2201,14 +2201,53 @@ static JSValue js_os_ttyGetWinSize(JSContext *ctx, JSValueConst this_val,
     }
 }
 
+/* nxnode: the first ttySetRaw saves the modes of the tty. ttyRestore and the exit
+   handlers put them back. A second ttySetRaw must not save again: it would save the
+   raw modes and restore them at exit. */
 static struct termios oldtty;
+static int oldtty_fd = -1;       /* fd of the saved modes, -1: nothing saved */
+static int tty_hooks_installed;
+
+static void tty_restore_saved(void)
+{
+    if (oldtty_fd >= 0) {
+        tcsetattr(oldtty_fd, TCSANOW, &oldtty);
+        oldtty_fd = -1;
+    }
+}
 
 static void term_exit(void)
 {
-    tcsetattr(0, TCSANOW, &oldtty);
+    tty_restore_saved();
 }
 
-/* XXX: should add a way to go back to normal mode */
+/* A signal with the default action ends the process without the exit handlers.
+   Restore the tty, then run the default action. */
+static void tty_signal_exit(int sig)
+{
+    tty_restore_saved();
+    signal(sig, SIG_DFL);
+    kill(getpid(), sig);
+}
+
+static void tty_install_hooks(void)
+{
+    static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
+    sighandler_t old;
+    size_t i;
+
+    if (tty_hooks_installed)
+        return;
+    tty_hooks_installed = 1;
+    atexit(term_exit);
+    for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        /* Keep a handler or an ignore that the program set already. */
+        old = signal(sigs[i], tty_signal_exit);
+        if (old != SIG_DFL)
+            signal(sigs[i], old);
+    }
+}
+
 static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
@@ -2220,7 +2259,10 @@ static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
 
     memset(&tty, 0, sizeof(tty));
     tcgetattr(fd, &tty);
-    oldtty = tty;
+    if (oldtty_fd < 0) {
+        oldtty = tty;
+        oldtty_fd = fd;
+    }
 
     tty.c_iflag &= ~(IGNBRK|BRKINT|PARMRK|ISTRIP
                           |INLCR|IGNCR|ICRNL|IXON);
@@ -2233,7 +2275,21 @@ static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
 
     tcsetattr(fd, TCSANOW, &tty);
 
-    atexit(term_exit);
+    tty_install_hooks();
+    return JS_UNDEFINED;
+}
+
+/* os.ttyRestore(fd): put back the modes that the first ttySetRaw saved.
+   The next ttySetRaw saves the modes again. */
+static JSValue js_os_ttyRestore(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    int fd;
+
+    if (JS_ToInt32(ctx, &fd, argv[0]))
+        return JS_EXCEPTION;
+    if (oldtty_fd == fd)
+        tty_restore_saved();
     return JS_UNDEFINED;
 }
 
@@ -4479,6 +4535,9 @@ static const JSCFunctionListEntry js_os_funcs[] = {
 #if !defined(__wasi__)
     JS_CFUNC_DEF("ttyGetWinSize", 1, js_os_ttyGetWinSize ),
     JS_CFUNC_DEF("ttySetRaw", 1, js_os_ttySetRaw ),
+#if !defined(_WIN32)
+    JS_CFUNC_DEF("ttyRestore", 1, js_os_ttyRestore ),
+#endif
 #endif
     JS_CFUNC_DEF("remove", 1, js_os_remove ),
     JS_CFUNC_DEF("rename", 2, js_os_rename ),
