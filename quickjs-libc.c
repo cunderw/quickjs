@@ -2201,11 +2201,12 @@ static JSValue js_os_ttyGetWinSize(JSContext *ctx, JSValueConst this_val,
     }
 }
 
-/* nxnode: the first ttySetRaw saves the modes of the tty. ttyRestore and the exit
-   handlers put them back. A second ttySetRaw must not save again: it would save the
-   raw modes and restore them at exit. */
+/* nxnode: ttySetRaw saves the modes of the tty when no saved modes are pending.
+   ttyRestore and the exit handlers put them back and clear them. A second ttySetRaw
+   without a restore between must not save again: it would save the raw modes and
+   restore them at exit. */
 static struct termios oldtty;
-static int oldtty_fd = -1;       /* fd of the saved modes, -1: nothing saved */
+static volatile sig_atomic_t oldtty_fd = -1; /* fd of the saved modes, -1: nothing saved */
 static int tty_hooks_installed;
 
 static void tty_restore_saved(void)
@@ -2230,10 +2231,22 @@ static void tty_signal_exit(int sig)
     kill(getpid(), sig);
 }
 
+/* Ask for the disposition of a signal without a change. OPENSTEP 4.2 has no sigaction
+   in libc, only the BSD sigvec. */
+static int tty_signal_is_default(int sig)
+{
+#if defined(__NeXT__)
+    struct sigvec sv;
+    return sigvec(sig, NULL, &sv) == 0 && sv.sv_handler == SIG_DFL;
+#else
+    struct sigaction sa;
+    return sigaction(sig, NULL, &sa) == 0 && sa.sa_handler == SIG_DFL;
+#endif
+}
+
 static void tty_install_hooks(void)
 {
     static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
-    sighandler_t old;
     size_t i;
 
     if (tty_hooks_installed)
@@ -2241,10 +2254,10 @@ static void tty_install_hooks(void)
     tty_hooks_installed = 1;
     atexit(term_exit);
     for (i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
-        /* Keep a handler or an ignore that the program set already. */
-        old = signal(sigs[i], tty_signal_exit);
-        if (old != SIG_DFL)
-            signal(sigs[i], old);
+        /* Keep a handler or an ignore that the program set already. Ask for the
+           disposition first, so that no signal can reach tty_signal_exit by mistake. */
+        if (tty_signal_is_default(sigs[i]))
+            signal(sigs[i], tty_signal_exit);
     }
 }
 
@@ -2258,8 +2271,8 @@ static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
 
     memset(&tty, 0, sizeof(tty));
-    tcgetattr(fd, &tty);
-    if (oldtty_fd < 0) {
+    /* Save the modes only if tcgetattr works. A non-tty fd must not claim oldtty_fd. */
+    if (tcgetattr(fd, &tty) == 0 && oldtty_fd < 0) {
         oldtty = tty;
         oldtty_fd = fd;
     }
@@ -2267,7 +2280,9 @@ static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
     tty.c_iflag &= ~(IGNBRK|BRKINT|PARMRK|ISTRIP
                           |INLCR|IGNCR|ICRNL|IXON);
     tty.c_oflag |= OPOST;
-    tty.c_lflag &= ~(ECHO|ECHONL|ICANON|IEXTEN);
+    /* nxnode: ISIG off, as Node's setRawMode does. Ctrl-C arrives as the byte 0x03 and
+       does not send SIGINT to the foreground group. ttyRestore brings ISIG back. */
+    tty.c_lflag &= ~(ECHO|ECHONL|ICANON|IEXTEN|ISIG);
     tty.c_cflag &= ~(CSIZE|PARENB);
     tty.c_cflag |= CS8;
     tty.c_cc[VMIN] = 1;
@@ -2279,7 +2294,7 @@ static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-/* os.ttyRestore(fd): put back the modes that the first ttySetRaw saved.
+/* os.ttyRestore(fd): put back the modes that ttySetRaw saved, ISIG included.
    The next ttySetRaw saves the modes again. */
 static JSValue js_os_ttyRestore(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)

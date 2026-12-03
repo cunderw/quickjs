@@ -126,12 +126,14 @@ Return the TTY size as `[width, height]` or `null` if not available.
 
 ### `ttySetRaw(fd)`
 
-Set the TTY in raw mode.
-The first call saves the TTY modes. The process restores them at exit, also on `SIGINT`, `SIGTERM` and `SIGHUP` with the default action.
+Set the TTY in raw mode. Raw mode clears `ISIG`, so Ctrl-C arrives as the byte `0x03` and sends no signal.
+The call saves the TTY modes when no saved modes are pending, that is on the first call after the start or after a `ttyRestore`.
+The process restores the saved modes at exit, also on `SIGINT`, `SIGTERM` and `SIGHUP` with the default action.
 
 ### `ttyRestore(fd)`
 
-Put back the TTY modes that the first `ttySetRaw(fd)` saved (POSIX only).
+Put back the TTY modes that `ttySetRaw(fd)` saved, `ISIG` included, and clear them (POSIX only).
+The next `ttySetRaw(fd)` saves the modes again.
 
 ### `remove(filename)`
 
